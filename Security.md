@@ -1,211 +1,192 @@
 # Security
 
-> **Security best practices and hardening guide for ShadowCheck**
+> Security posture and secrets handling for ShadowCheck
 
 ---
 
 ## Security Architecture
 
-**Multi-Layered Approach:**
+ShadowCheck uses a layered model:
 
-1. **Network Security**: HTTPS/TLS, firewall, rate limiting
-2. **Application Security**: CORS, CSP headers, input validation
-3. **Data Security**: SQL injection prevention, parameterized queries
-4. **Access Control**: RBAC, session-based auth, API keys
-5. **Secrets Management**: Keyring/Docker secrets, never in code
+1. **Transport security**: HTTPS/TLS, HSTS, reverse-proxy hardening
+2. **Application security**: CSP, CORS, input validation, rate limiting
+3. **Data security**: parameterized SQL, least-privilege DB roles, audit-friendly backups
+4. **Access control**: session auth, admin gating, API key protection for sensitive routes
+5. **Secrets management**: AWS Secrets Manager as the canonical store, environment variables only as explicit runtime overrides
 
 ---
 
 ## Security Headers
 
-```javascript
-// Applied by securityHeaders middleware
-Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net;
+Applied by the server security middleware:
+
+```text
+Content-Security-Policy
 X-Frame-Options: DENY
 X-Content-Type-Options: nosniff
-X-XSS-Protection: 1; mode=block
-Strict-Transport-Security: max-age=31536000
+Strict-Transport-Security
 ```
+
+Exact header values can evolve with deployment settings, but the intent is stable: reduce script injection, clickjacking, MIME confusion, and downgrade risk.
 
 ---
 
 ## Secrets Management
 
-### Priority Order (highest to lowest):
+### Current source of truth
 
-1. Docker Secrets (`/run/secrets/*`)
-2. System Keyring (via `keytar`)
-3. Environment Variables (`.env`)
+ShadowCheck does **not** use Docker secrets or local keyring as the primary mechanism.
 
-### Required Secrets
+The current implementation is:
 
-- `db_password` - PostgreSQL user password
-- `db_admin_password` - PostgreSQL admin password
-- `mapbox_token` - Mapbox GL JS token
+1. **AWS Secrets Manager**: canonical source of truth
+2. **Environment variables**: explicit runtime overrides only
 
-### Setting Secrets
+Secrets are loaded by `server/src/services/secretsManager.ts`.
 
-```bash
-# Keyring (development)
-node scripts/set-secret.js db_password "your-password"
+### What is no longer current
 
-# Docker secrets (production)
-echo "your-password" > secrets/db_password.txt
-chmod 600 secrets/db_password.txt
-```
+The following guidance is obsolete and should not be used:
 
-### Password Rotation
+- Docker secret files under `/run/secrets/*`
+- local `secrets/*.txt` files
+- keyring / `keytar` workflows as the normal path
 
-Rotate database passwords every 60-90 days:
+### Required secrets
 
-```bash
-# Automated rotation (local or AWS)
-./scripts/rotate-db-password.sh
-```
+- `db_password`
 
-See `deploy/aws/docs/PASSWORD_ROTATION.md` for detailed procedures.
+### Common optional secrets
 
-# Docker Secrets (production)
+- `db_admin_password`
+- `mapbox_token`
+- `wigle_api_name`
+- `wigle_api_token`
+- `wigle_api_encoded`
+- `google_maps_api_key`
+- `mapbox_unlimited_api_key`
+- `opencage_api_key`
+- `locationiq_api_key`
 
-echo "your-password" > secrets/db_password.txt
-chmod 600 secrets/\*
+### Resolution behavior
 
-````
+At startup, the app:
+
+1. checks for an explicit environment override for a secret
+2. otherwise loads from AWS Secrets Manager
+3. auto-generates `db_password` only if missing, then attempts to persist it back to AWS Secrets Manager
+
+This means AWS remains the authoritative store even when bootstrap recovery is needed.
+
+### Operational rules
+
+- Do not write secrets to `.env`
+- Do not create helper files containing secrets
+- Do not rely on Docker secret mounts
+- Do not document keyring-only procedures as current practice
+- Keep non-secret config separate from credential material
+
+---
+
+## Password Rotation
+
+Rotate database and service credentials on a regular schedule and verify the updated values exist in AWS Secrets Manager before restarting dependent services.
+
+If you rotate database credentials, also confirm:
+
+- the PostgreSQL user password matches the stored secret
+- the application can still read the updated secret
+- any admin tooling using `db_admin_password` is updated consistently
 
 ---
 
 ## SQL Injection Prevention
 
-All database queries use parameterized statements:
+Database queries should remain parameterized:
 
 ```typescript
-// ✅ Safe - parameterized query
 const result = await query('SELECT * FROM networks WHERE bssid = $1', [bssid]);
+```
 
-// ❌ Unsafe - never do this
-const result = await query(`SELECT * FROM networks WHERE bssid = '${bssid}'`);
-````
+Avoid string interpolation for SQL input.
 
 ---
 
-## Authentication & Authorization
+## Authentication and Authorization
 
-### Role-Based Access Control (RBAC)
-
-- **Admin Role**: Required for `/admin` page and data-modifying operations
-- **User Role**: Standard access to dashboards and mapping
-
-### API Key Authentication
-
-Protected endpoints:
-
-- `GET /api/admin/backup`
-- `POST /api/admin/restore`
-
-```bash
-curl -H "x-api-key: your-key" http://localhost:3001/api/admin/backup
-```
-
-### Rate Limiting
-
-- **Limit**: 1000 requests per 15 minutes per IP
-- **Response**: 429 Too Many Requests when exceeded
+- Admin-only routes remain gated behind authenticated admin access
+- Sensitive operational endpoints can require API key checks
+- Session and cookie behavior should be reviewed with every auth change
 
 ---
 
 ## Security Best Practices
 
-### ✅ DO
+### Do
 
-- Use system keyring for local development
-- Use Docker secrets for production
-- Rotate secrets regularly
-- Use strong, randomly generated passwords
-- Restrict file permissions on secret files (`chmod 600`)
-- Use parameterized queries for all database access
-- Validate all user input
-- Sanitize output (XSS prevention)
-- Use HTTPS in production
+- keep credentials in AWS Secrets Manager
+- use environment variables only as intentional overrides
+- rotate credentials regularly
+- validate secrets at startup
+- use parameterized queries everywhere
+- keep file permissions tight on non-secret operational config
+- use HTTPS in deployed environments
 
-### ❌ DON'T
+### Do not
 
-- Commit `.env` files to git
-- Hardcode secrets in source code
-- Store secrets in Docker images
-- Share secrets via email or chat
-- Use weak or default passwords
-- Use string concatenation for SQL queries
+- commit secrets
+- store secrets in `.env`
+- write secret helper files to disk
+- document Docker secrets as the active production model
+- treat local keyring as the canonical source
 
 ---
 
 ## Threat Model
 
-**Primary Threat**: Unauthorized data access and manipulation
+Primary risks:
 
-**Mitigations**:
+- unauthorized data access
+- credential leakage
+- admin endpoint abuse
+- injection and input-manipulation attacks
 
-- Rate limiting (1000 req/15min per IP)
-- API key for sensitive endpoints
-- CORS origin whitelisting
-- SQL injection prevention
-- XSS prevention
-- Request body size limiting (10MB)
+Primary mitigations:
 
----
-
-## Secrets Validation
-
-Secrets are validated at application startup:
-
-```javascript
-// server/src/utils/validateSecrets.js
-async function validateSecrets() {
-  const required = ['db_password', 'mapbox_token'];
-
-  for (const secret of required) {
-    if (!secretsManager.get(secret)) {
-      throw new Error(`Required secret '${secret}' not found`);
-    }
-  }
-}
-```
+- parameterized SQL
+- rate limiting
+- CSP / header hardening
+- least-privilege DB access
+- startup secret validation
+- keeping secrets out of the filesystem
 
 ---
 
 ## Troubleshooting
 
-### Secret Not Found
+### Secret not found
 
-```
-Error: Required secret 'db_password' not found
-```
+If a required secret is missing:
 
-**Solution**:
+1. check the AWS secret exists in the configured secret bundle
+2. verify AWS region and IAM access
+3. use an environment override only if you intentionally need a temporary local override
 
-1. Set via keyring: `node scripts/set-secret.js db_password "password"`
-2. Create Docker secret file: `echo "password" > secrets/db_password.txt`
+### AWS access failure
 
-### Keyring Access Denied
+If AWS Secrets Manager cannot be reached:
 
-```
-Error: Access to keyring denied
-```
+- verify `AWS_REGION` or `AWS_DEFAULT_REGION`
+- verify IAM credentials and permissions
+- confirm the configured secret name is correct
 
-**Linux**: Install libsecret
-
-```bash
-sudo apt-get install libsecret-1-dev
-```
-
-**macOS**: Keyring uses macOS Keychain automatically
-
-**Windows**: Keyring uses Windows Credential Manager automatically
+ShadowCheck may log that AWS Secrets Manager is unavailable; treat that as a deployment or credentials problem first, not as a cue to fall back to disk-backed secret files.
 
 ---
 
 ## Related Documentation
 
-- [Secrets Management](https://github.com/cyclonite69/shadowcheck-static/blob/main/docs/security/SECRETS_MANAGEMENT.md) - Detailed secrets guide
-- [SQL Injection Prevention](https://github.com/cyclonite69/shadowcheck-static/blob/main/docs/security/SQL_INJECTION_PREVENTION.md) - Database security
-- [Architecture](Architecture) - Security architecture overview
-- [Development](Development) - Secure development practices
+- [Architecture](Architecture)
+- [Development](Development)
+- Repo docs: `docs/SECRETS.md`
+- Repo docs: `docs/SECURITY_POLICY.md`
